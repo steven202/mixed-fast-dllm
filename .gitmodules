@@ -1,0 +1,6 @@
+[submodule "Fast-dLLM"]
+	path = Fast-dLLM
+	url = https://github.com/steven202/tidal2-Fast-dLLM.git
+[submodule "tidal2"]
+	path = tidal2
+	url = https://github.com/steven202/tidal2.git

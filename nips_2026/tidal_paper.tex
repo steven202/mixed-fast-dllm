@@ -1,0 +1,610 @@
+\documentclass[draft]{article}
+
+\usepackage{neurips_2026}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{hyperref}
+\usepackage{url}
+\usepackage{booktabs}
+\usepackage{amsfonts}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{amsthm}
+\usepackage{nicefrac}
+\usepackage{microtype}
+\usepackage[table]{xcolor}
+\usepackage{graphicx}
+\usepackage{multirow}
+\usepackage{float}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta, positioning, calc, shapes.geometric, fit, external}
+\tikzexternalize[prefix=tikz_cache/]
+
+\definecolor{tidalPanel}{RGB}{248,248,246}
+\definecolor{tidalInput}{RGB}{244,240,220}
+\definecolor{tidalModel}{RGB}{231,234,240}
+\definecolor{tidalMethod}{RGB}{224,229,238}
+\definecolor{tidalAccept}{RGB}{222,238,226}
+\definecolor{tidalMask}{RGB}{198,178,112}
+\definecolor{tidalCand}{RGB}{92,112,150}
+\definecolor{tidalLock}{RGB}{66,122,86}
+\definecolor{tidalBad}{RGB}{157,76,76}
+\definecolor{tidalLine}{RGB}{65,70,78}
+
+\newtheorem{proposition}{Proposition}
+\newtheorem{lemma}{Lemma}
+
+\title{TIDAL: Temporal and Information-Driven Adaptive Locking for Diffusion Language Models}
+
+\author{Anonymous Authors}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Masked diffusion language models generate text by repeatedly predicting and writing masked tokens, enabling parallel updates but making inference sensitive to premature token transfer.
+Existing acceleration rules largely rely on a single-step confidence threshold: when a token's current probability is high enough, it is written permanently.
+We show empirically that this criterion is incomplete: high-confidence predictions can be transient, while stable trajectories across sampling steps are far more reliable.
+We propose TIDAL, a training-free decoding framework that transfers masked tokens using two coupled signals: an information-driven dynamic threshold and temporal consistency.
+TIDAL removes hand-tuned constants from the active decoding rule: thresholds, budget margins, and outer-loop schedules are derived from the base confidence threshold and online statistics such as entropy, confidence dispersion, decoded ratio, and prediction stability.
+On LLaDA-1.5, LLaDA-8B, and Dream-v0-Base-7B across GSM8K, HumanEval, Math500, and MBPP, TIDAL variants improve tokens-per-forward (TPF) on every evaluated full-sample setting with model-dependent quality tradeoffs.
+Progress, distribution, and trajectory signals expose complementary behavior: progress gives the largest TPF gains, distribution adapts to online uncertainty, and trajectory consistency filters spurious high-confidence peaks but can be conservative on some model-task pairs.
+\end{abstract}
+
+\section{Introduction}
+
+Autoregressive language models decode one token at a time; masked diffusion language models (MDLMs) instead refine many positions in parallel through iterative denoising.
+This parallelism is the core promise of recent large diffusion language models such as LLaDA~\citep{llada2025}, Dream~\citep{dream2025}, and block diffusion models~\citep{blockdiffusion2025}.
+Yet it also creates a new inference problem: the model must decide which predicted tokens are safe to write, because once a masked position is filled, future sampling steps condition on it.
+
+The dominant practical solution is confidence-aware parallel decoding.
+Fast-dLLM~\citep{fastdllm2025} enables approximate KV caching for diffusion LLMs and writes tokens whose confidence exceeds a threshold.
+This makes decoding dramatically faster, but it leaves an important question open:
+\emph{what does confidence mean in an iterative masked sampling trajectory?}
+A token can have a large probability at one step and still change at the next step as neighboring masks are resolved.
+In other words, single-step confidence measures a snapshot, while diffusion decoding is a trajectory.
+
+This paper studies adaptive token transfer from that trajectory view.
+Our key observation is that safe early commitment should depend on both \emph{information} and \emph{trajectory consistency}.
+Information-driven signals, such as entropy and confidence dispersion, tell us whether the current block contains easy tokens that can be separated from hard ones.
+Temporal signals, such as whether a position's top prediction remains unchanged across consecutive sampling steps, tell us whether a high-confidence prediction is persistent rather than a spurious peak.
+
+We propose TIDAL, short for Temporal and Information-Driven Adaptive Locking.
+TIDAL is not a collection of unrelated choices; it is a general transfer rule:
+\begin{equation}
+\mathrm{Transfer}_{t,i}
+= \mathbf{1}\!\left[c_{t,i}\ge \tau_t\right]\,
+  \mathbf{1}\!\left[s_{t,i}\ge s_{\mathrm{req}}\right],
+\label{eq:general-transfer}
+\end{equation}
+where $c_{t,i}$ is the current confidence for masked position $i$, $\tau_t$ is an adaptive threshold, and $s_{t,i}$ is a temporal stability score.
+Different TIDAL instances correspond to different choices of $\tau_t$ and $s_{\mathrm{req}}$.
+Every scalar in the transfer rule is derived from the baseline threshold $\theta$ or online decoding statistics.
+
+The rule is applied inside each sampling block as follows.
+First, the model proposes candidate tokens and confidences for all still-masked positions.
+Second, a TIDAL signal determines the threshold used at this step.
+Third, the transfer set is written into the block while the remaining positions stay masked for the next sampling step.
+This changes the token-transfer trajectory, not the model weights or the benchmark scoring rule.
+
+This trajectory view leads to three concrete contributions.
+First, we formulate premature commitment in MDLM decoding as a reliability problem over sampling trajectories rather than a purely single-step confidence problem.
+Second, we introduce TIDAL as a unified training-free transfer framework and instantiate it with progressively richer online evidence: block progress, confidence geometry, and temporal consistency.
+Third, we give a simple analysis showing why stability reduces false transfers whenever wrong high-confidence predictions are less persistent than correct ones.
+
+We evaluate the three TIDAL instances across three diffusion LLMs and four reasoning/code tasks, using task score and TPF as the main metrics.
+The experiments are paired with motivation traces across LLaDA-1.5, LLaDA-8B, and Dream, which show how thresholds, transfer counts, and stability evolve during decoding.
+
+\section{Background and Related Work}
+
+\paragraph{Discrete and masked diffusion for language.}
+Diffusion models were first popularized for continuous data~\citep{ddpm2020}, and discrete variants such as D3PM extend denoising diffusion to categorical state spaces~\citep{d3pm2021}.
+Text diffusion has been explored through continuous latent denoising~\citep{diffusionlm2022}, score-entropy discrete diffusion~\citep{sedd2023}, and masked diffusion language modeling~\citep{mdlm2024}.
+Large-scale MDLMs such as LLaDA challenge the assumption that strong language modeling must be autoregressive, using a forward masking process and a learned reverse process to predict masked tokens~\citep{llada2025}.
+Dream further demonstrates that diffusion LLMs can support parallel denoising, planning flexibility, and tunable accuracy-efficiency tradeoffs~\citep{dream2025}.
+
+\paragraph{Efficient diffusion LLM decoding.}
+The inference cost of MDLMs comes from repeated full or blockwise denoising passes.
+Fast-dLLM introduces blockwise approximate KV cache and confidence-aware parallel decoding, showing that cached diffusion LLM inference can be made practical~\citep{fastdllm2025}.
+Fast-dLLM v2 studies efficient block diffusion architectures and hierarchical caching~\citep{fastdllmv22025}.
+These systems establish confidence-aware token transfer as a useful primitive; TIDAL asks how that primitive should be made adaptive and reliable without learned predictors or hand-tuned constants.
+
+\paragraph{Adaptive computation and speculative decoding.}
+Autoregressive acceleration methods such as speculative decoding~\citep{specdecoding2023} and memory-aware serving systems such as vLLM~\citep{vllm2023} exploit structure in sequential decoding.
+MDLMs expose a different structure: many candidate tokens are proposed simultaneously, but accepting a wrong one corrupts the context for future sampling steps.
+This makes token-level transfer decisions central to diffusion decoding.
+
+\section{Motivation: Confidence Is a Trajectory Signal}
+
+We first examine token-transfer traces across LLaDA-1.5, LLaDA-8B, and Dream.
+The traces cover the three TIDAL instances and record how decoded ratio, threshold, transfer count, confidence statistics, and instability evolve during sampling.
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=0.3\linewidth]{figures/cross_model_tau.png}
+    \caption{Motivation traces across models. Dynamic thresholds are not arbitrary constants: they follow systematic trajectories as blocks fill and uncertainty changes. These traces motivate treating token transfer as an online control problem rather than a fixed-threshold decision.}
+    \label{fig:motivation-cross}
+\end{figure}
+
+\paragraph{Observation 1: easy and hard tokens separate during a block.}
+At the start of a block, many tokens are still masked and global uncertainty is high.
+As easy positions are resolved, remaining positions become concentrated around hard semantic, numerical, or syntactic choices.
+This suggests that the transfer threshold should adapt to the number and uncertainty of remaining masked positions rather than remain fixed.
+
+\paragraph{Observation 2: single-step confidence can be misleading.}
+In parallel denoising, a high-confidence token at step $t$ may be caused by the current mask pattern rather than by a stable local optimum.
+If the top prediction changes at step $t+1$, the previous high probability was a spurious peak.
+This motivates using temporal stability as an additional transfer condition.
+
+\paragraph{Observation 3: the transfer rule needs complementary evidence.}
+Decoded ratio, confidence dispersion, entropy, and temporal stability answer different questions.
+Decoded ratio asks how much of the block remains unresolved; confidence dispersion asks whether easy and hard masked positions are separable; entropy asks how uncertain the masked distribution is; stability asks whether the token identity persists across sampling steps.
+TIDAL uses these signals as three transfer rules with the same interface rather than as unrelated choices.
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=0.32\linewidth]{figures/llada15_tau_vs_ratio.png}
+    \includegraphics[width=0.32\linewidth]{figures/llada15_transfer_distribution.png}
+    \includegraphics[width=0.32\linewidth]{figures/llada15_single_block_trace.png}
+    \caption{LLaDA-1.5 motivation plots. Left: threshold trajectories versus decoded ratio. Middle: transfer-count distribution. Right: a single-block trace showing how threshold and transfer decisions evolve within one block.}
+    \label{fig:motivation-llada}
+\end{figure}
+
+\section{The TIDAL Framework}
+
+\subsection{Sampling-step transfer rule}
+
+Consider a generated block of length $B$ at sampling step $t$.
+Let $M_t$ be the set of still-masked positions.
+For each $i\in M_t$, the model predicts a distribution $p_{t,i}(\cdot)$ over the vocabulary, a top token $\hat{x}_{t,i}=\arg\max_v p_{t,i}(v)$, and confidence
+\begin{equation}
+c_{t,i}=\max_v p_{t,i}(v).
+\end{equation}
+Let $\theta$ be the base threshold inherited from the baseline decoder.
+At every sampling step, TIDAL first scores all still-masked positions in the current block, then forms a transfer set
+\begin{equation}
+I_t=\{i\in M_t: c_{t,i}\ge \tau_{t,i}\}\cup
+\left\{\arg\max_{i\in M_t} c_{t,i}\right\}.
+\label{eq:transfer-set}
+\end{equation}
+Only positions in $I_t$ are written into the block:
+\begin{equation}
+x_{t+1,i} =
+\begin{cases}
+\hat{x}_{t,i}, & i\in I_t,\\
+x_{t,i}, & i\notin I_t.
+\end{cases}
+\end{equation}
+The forced highest-confidence token is not an acceleration parameter; it is a termination condition.
+Without it, a conservative threshold could produce an empty transfer set and stall the sampler.
+All TIDAL variants therefore differ only in how they choose the per-step threshold $\tau_{t,i}$.
+
+\subsection{Progress-TIDAL: adapting from block progress}
+
+The first step is to remove the most brittle part of a fixed threshold: it treats the beginning and the end of a block as equally reliable.
+At the beginning of a block, most positions are still masked, so requiring the base threshold can make $I_t$ unnecessarily small.
+The sampler then spends model forwards without exposing enough written context for later positions.
+Near the end of a block, the remaining masked positions are usually the hard cases and should be judged more conservatively.
+
+Progress-TIDAL is the minimal adaptive rule for this cold-start problem.
+It uses only the decoded ratio
+\begin{equation}
+r_t=1-\frac{|M_t|}{B}
+\end{equation}
+and sets
+\begin{equation}
+\tau_t=\theta-(1-\theta)(1-r_t).
+\label{eq:progress}
+\end{equation}
+The schedule starts at the lowest threshold allowed by the base margin and rises to $\theta$ as the block fills.
+It therefore asks a deliberately simple question: if all we know is how much of the block has been written, can we transfer earlier without changing the decoder or adding learned predictors?
+
+\subsection{Distribution-TIDAL: adapting from confidence geometry}
+
+Progress is useful but incomplete.
+It says where the sampler is inside a block, but not whether the current predictions actually separate easy positions from hard ones.
+An early block can contain a few highly reliable tokens, while a late block can still be globally ambiguous.
+Distribution-TIDAL therefore replaces progress alone with statistics of the current prediction distribution.
+
+Let $C_t=\{c_{t,i}:i\in M_t\}$.
+If the values in $C_t$ are well separated, the high-confidence positions are reliable relative to the rest of the block and can be transferred earlier.
+If the confidence distribution is flat, lowering the threshold would mostly transfer arbitrary guesses.
+We measure this separation by the coefficient of variation,
+\begin{equation}
+\mathrm{CV}(C_t)=\frac{\mathrm{std}(C_t)}{\mathrm{mean}(C_t)+\epsilon},
+\end{equation}
+and use the mean entropy $H_t$ to measure how much uncertainty remains among masked positions.
+The entropy is converted to a bounded saturation factor
+\begin{equation}
+\mathrm{sat}(H_t)=1-\exp(-H_t),
+\end{equation}
+which is near zero when the distribution is already sharp and approaches one as uncertainty grows.
+The available amount by which a threshold can be relaxed is naturally limited by the distance from the base threshold to certainty, $1-\theta$.
+Thus the threshold gap is
+\begin{equation}
+g_t=(1-\theta)\tanh(\mathrm{CV}(C_t)),
+\end{equation}
+and the adaptive threshold is
+\begin{equation}
+\tau_t=\theta-g_t\,\mathrm{sat}(H_t).
+\label{eq:cv-threshold}
+\end{equation}
+This construction makes each scalar interpretable.
+The base threshold sets the conservative reference point; $\tanh$ prevents confidence dispersion from creating an unbounded gap; entropy controls whether that gap should be active in the current sampling state.
+No task-specific coefficient is introduced.
+
+\subsection{Trajectory-TIDAL: adding temporal reliability}
+
+Distribution-TIDAL is still a single-step rule.
+It can tell whether a token is confident now, but not whether that confidence persists.
+A masked position can have high confidence at one sampling step and still change its top prediction at the next step.
+Such a token is not yet reliable, even if $c_{t,i}$ is large.
+Trajectory-TIDAL adds the final layer of evidence: temporal consistency of the predicted token identity.
+
+We track a per-position stability score
+\begin{equation}
+s_{t,i} =
+\begin{cases}
+s_{t-1,i}+1, & \hat{x}_{t,i}=\hat{x}_{t-1,i},\\
+0, & \text{otherwise}.
+\end{cases}
+\end{equation}
+Stable positions use the Distribution-TIDAL threshold, while unstable positions receive the conservative base threshold:
+\begin{equation}
+\tau_{t,i} =
+\begin{cases}
+\tau_t, & s_{t,i}>0,\\
+\theta, & s_{t,i}=0.
+\end{cases}
+\end{equation}
+The minimal nonzero condition $s_{t,i}>0$ asks only whether the current top token has persisted for one previous step.
+This is deliberately weak: the goal is not to delay all difficult tokens, but to prevent transient high-confidence spikes from being written too early.
+The three variants therefore form a progression of evidence: block progress, confidence geometry, and temporal reliability.
+
+\begin{figure}[t]
+\centering
+\tikzexternaldisable
+\resizebox{0.98\linewidth}{!}{%
+\begin{tikzpicture}[
+    font=\sffamily\scriptsize,
+    panel/.style={rounded corners=5pt, draw=tidalLine!28, fill=tidalPanel, line width=0.6pt},
+    subpanel/.style={rounded corners=4pt, draw=tidalLine!25, fill=white, line width=0.45pt},
+    token/.style={rectangle, minimum width=0.28cm, minimum height=0.28cm, draw=white, line width=0.18mm},
+    mask/.style={token, fill=tidalMask},
+    cand/.style={token, fill=tidalCand},
+    lock/.style={token, fill=tidalLock},
+    bad/.style={token, fill=tidalBad},
+    arr/.style={-{Latex[length=2.0mm]}, line width=0.68pt, draw=tidalLine},
+    note/.style={anchor=west, align=left, font=\sffamily\scriptsize}
+]
+
+\path[panel] (-0.20,1.70) rectangle (15.55,-4.35);
+\node[font=\bfseries, anchor=west] at (0.05,1.38) {TIDAL chooses write-now vs. wait-later tokens};
+\node[anchor=west, font=\scriptsize] at (0.05,1.02) {same block, multiple sampling steps};
+
+\def\x0{1.35}
+\def\dx{0.34}
+\def\yA{0.55}
+\def\yB{-0.45}
+\def\yC{-1.45}
+\def\yD{-2.45}
+\def\xrule{8.05}
+
+\path[subpanel] (7.55,0.88) rectangle (15.05,-2.62);
+\node[anchor=west, font=\bfseries\scriptsize] at (\xrule,0.58) {same step, different transfer sets};
+
+\node[anchor=east] at (0.85,\yA) {$x_t$};
+\foreach \i/\style in {0/lock,1/lock,2/lock,3/mask,4/mask,5/mask,6/mask,7/mask,8/mask,9/mask,10/mask,11/mask} {
+  \node[\style] at ({\x0+\dx*\i},\yA) {};
+}
+\draw[tidalLine!55, line width=0.55pt] ({\x0+2.5*\dx},0.92) -- ({\x0+2.5*\dx},0.74) -- ({\x0+11.5*\dx},0.74) -- ({\x0+11.5*\dx},0.92);
+
+\draw[arr] ({\x0+6.8*\dx},0.25) -- node[right, font=\scriptsize] {$I_t$} ({\x0+6.8*\dx},-0.12);
+\node[anchor=east] at (0.85,\yB) {$x_{t+1}$};
+\foreach \i/\style in {0/lock,1/lock,2/lock,3/lock,4/mask,5/mask,6/lock,7/mask,8/mask,9/lock,10/mask,11/mask} {
+  \node[\style] at ({\x0+\dx*\i},\yB) {};
+}
+\node[bad] at ({\x0+5*\dx},-0.86) {};
+\draw[tidalBad, line width=0.6pt] ({\x0+4.45*\dx},-0.98) -- ({\x0+5.55*\dx},-0.98);
+
+\draw[arr] ({\x0+6.8*\dx},-0.75) -- node[right, font=\scriptsize] {$I_{t+1}$} ({\x0+6.8*\dx},-1.12);
+\node[anchor=east] at (0.85,\yC) {$x_{t+2}$};
+\foreach \i/\style in {0/lock,1/lock,2/lock,3/lock,4/lock,5/mask,6/lock,7/lock,8/mask,9/lock,10/lock,11/mask} {
+  \node[\style] at ({\x0+\dx*\i},\yC) {};
+}
+
+\draw[arr] ({\x0+6.8*\dx},-1.75) -- node[right, font=\scriptsize] {$I_{t+2}$} ({\x0+6.8*\dx},-2.12);
+\node[anchor=east] at (0.85,\yD) {$x_{t+3}$};
+\foreach \i/\style in {0/lock,1/lock,2/lock,3/lock,4/lock,5/lock,6/lock,7/lock,8/lock,9/lock,10/lock,11/lock} {
+  \node[\style] at ({\x0+\dx*\i},\yD) {};
+}
+
+\def\rx{10.15}
+\def\rdx{0.25}
+\node[anchor=east, font=\bfseries\scriptsize] at (9.62,0.05) {Progress};
+\node[anchor=west, font=\scriptsize] at (13.05,0.05) {$r_t$};
+\foreach \i/\style in {0/lock,1/lock,2/lock,3/lock,4/mask,5/lock,6/mask,7/mask,8/lock,9/mask} {
+  \node[\style, minimum width=0.20cm, minimum height=0.20cm] at ({\rx+\rdx*\i},0.05) {};
+}
+\node[anchor=east, font=\bfseries\scriptsize] at (9.62,-0.62) {Distribution};
+\node[anchor=west, font=\scriptsize] at (13.05,-0.62) {$C_t,H_t$};
+\foreach \i/\style in {0/lock,1/mask,2/lock,3/lock,4/mask,5/mask,6/lock,7/mask,8/mask,9/lock} {
+  \node[\style, minimum width=0.20cm, minimum height=0.20cm] at ({\rx+\rdx*\i},-0.62) {};
+}
+\node[anchor=east, font=\bfseries\scriptsize] at (9.62,-1.29) {Trajectory};
+\node[anchor=west, font=\scriptsize] at (13.05,-1.29) {$C_t,H_t,s_t$};
+\foreach \i/\style in {0/lock,1/mask,2/lock,3/mask,4/bad,5/mask,6/lock,7/mask,8/mask,9/mask} {
+  \node[\style, minimum width=0.20cm, minimum height=0.20cm] at ({\rx+\rdx*\i},-1.29) {};
+}
+\draw[arr] (11.30,-1.65) -- (11.30,-2.02);
+\node[anchor=west, font=\scriptsize] at (11.55,-1.86) {$I_t$: write now};
+
+\node[lock] at (1.35,-3.55) {};
+\node[anchor=west] at (1.58,-3.55) {written};
+\node[mask] at (2.70,-3.55) {};
+\node[anchor=west] at (2.93,-3.55) {masked};
+\node[bad] at (4.05,-3.55) {};
+\node[anchor=west] at (4.28,-3.55) {unstable};
+\end{tikzpicture}
+}
+\caption{TIDAL transfer mechanisms. TIDAL changes the sampling trajectory by deciding, at each step, which predicted tokens are reliable enough to write now and which should stay masked until later evidence accumulates.}
+\label{fig:tidal-diagram}
+\tikzexternalenable
+\end{figure}
+
+\subsection{Parameter-free sampling budget}
+
+Beyond the token-transfer rule, TIDAL removes auxiliary constants from the sampling controller.
+Whenever the per-block sampling budget must adapt to uncertainty, it uses the same entropy saturation already used by the threshold rule:
+\begin{equation}
+\rho(H_t)=1-\exp(-H_t).
+\end{equation}
+Thus sampling is governed by the base confidence threshold and online uncertainty statistics, rather than by task-specific caps or hand-tuned margins.
+
+\section{Why Stability Helps}
+
+We give a minimal analysis showing why temporal consistency is a principled filter.
+The result is intentionally simple: it does not claim a full theory of MDLM decoding, but formalizes the key reliability assumption behind TIDAL.
+
+\begin{proposition}[Stability reduces false transfers]
+Let $A_{t,i}$ be the event that position $i$ has confidence above the dynamic threshold at step $t$.
+Let $W_{t,i}$ be the event that its top prediction is wrong.
+Assume high-confidence wrong predictions are less persistent than high-confidence correct predictions:
+\begin{equation}
+\Pr(\hat{x}_{t,i}=\hat{x}_{t-1,i}\mid A_{t,i}, W_{t,i})
+<
+\Pr(\hat{x}_{t,i}=\hat{x}_{t-1,i}\mid A_{t,i}, \neg W_{t,i}).
+\end{equation}
+Then conditioning transfer on one-step stability strictly lowers the probability of transferring a wrong token:
+\begin{equation}
+\Pr(W_{t,i}\mid A_{t,i}, s_{t,i}\ge 1)
+<
+\Pr(W_{t,i}\mid A_{t,i}).
+\end{equation}
+\end{proposition}
+
+\begin{proof}
+Let $S_{t,i}$ denote the event $s_{t,i}\ge 1$.
+By Bayes' rule,
+\begin{equation}
+\Pr(W\mid A,S)=
+\frac{\Pr(S\mid A,W)\Pr(W\mid A)}
+{\Pr(S\mid A,W)\Pr(W\mid A)+\Pr(S\mid A,\neg W)\Pr(\neg W\mid A)}.
+\end{equation}
+If $\Pr(S\mid A,W)<\Pr(S\mid A,\neg W)$ and both classes have nonzero mass, the above fraction is smaller than $\Pr(W\mid A)$.
+\end{proof}
+
+The proposition explains the role of temporal TIDAL: it does not require stability to be perfect.
+It only requires that wrong high-confidence predictions flicker more often than correct ones, which is exactly the failure mode observed in masked parallel denoising.
+
+\section{Experimental Setup}
+
+\paragraph{Models and tasks.}
+We evaluate LLaDA-1.5, LLaDA-8B, and Dream-v0-Base-7B on GSM8K, HumanEval, Math500, and MBPP.
+These benchmarks cover arithmetic reasoning, mathematical problem solving, and code generation.
+Within each benchmark, baseline decoding and TIDAL decoding are compared under the same prompts, answer parsing, and scoring rule, so the reported differences isolate the decoding procedure.
+The reported tables use the full benchmark samples available for each task.
+
+\paragraph{Metrics.}
+Main tables report task score and TPF.
+Score measures final-answer correctness under the benchmark evaluator.
+TPF measures how many generated tokens are obtained per model forward, so higher TPF indicates more efficient parallel decoding.
+
+\paragraph{Settings.}
+For each model family, all methods use the same generation budget and block size.
+The comparison changes only how masked positions are selected for transfer during diffusion sampling.
+
+\section{Results}
+
+\subsection{Main Results}
+
+Tables~\ref{tab:llada15-main} and~\ref{tab:dream-main} report the three TIDAL instances side by side on full-sample evaluations.
+Progress-TIDAL is the most aggressive TPF improver; Distribution-TIDAL gives a data-adaptive alternative, while Trajectory-TIDAL adds temporal filtering and can be more conservative.
+
+\begin{table}[H]
+\centering
+\caption{LLaDA-1.5 full-sample main results. Scores are percentages; TPF is tokens per model forward with relative gain over the baseline.}
+\label{tab:llada15-main}
+\renewcommand{\arraystretch}{1.14}
+\setlength{\tabcolsep}{4pt}
+\footnotesize
+\begin{tabular}{lc!{\vrule width 1pt}cccc}
+\toprule
+Task & Metric & Baseline & Progress-TIDAL & Distribution-TIDAL & Trajectory-TIDAL \\
+\midrule
+\multirow{2}{*}{GSM8K} & Score & \cellcolor{yellow!15}79.8 & 79.3 (-0.5) & 79.3 (-0.5) & 79.3 (-0.5) \\
+& TPF & \textcolor{blue}{2.56} & \cellcolor{yellow!20}\textcolor{blue}{3.43} (\textcolor{orange}{+34.0\%}) & \textcolor{blue}{3.26} (\textcolor{orange}{+27.3\%}) & \textcolor{blue}{3.24} (\textcolor{orange}{+26.6\%}) \\
+\midrule
+\multirow{2}{*}{HumanEval} & Score & 36.0 & \cellcolor{yellow!15}36.6 (+0.6) & 36.0 (+0.0) & 36.0 (+0.0) \\
+& TPF & \textcolor{blue}{0.80} & \cellcolor{yellow!20}\textcolor{blue}{2.73} (\textcolor{orange}{+241\%}) & \textcolor{blue}{2.65} (\textcolor{orange}{+231\%}) & \textcolor{blue}{2.64} (\textcolor{orange}{+230\%}) \\
+\midrule
+\multirow{2}{*}{Math500} & Score & \cellcolor{yellow!15}37.2 & 36.6 (-0.6) & 36.2 (-1.0) & 36.4 (-0.8) \\
+& TPF & \textcolor{blue}{2.04} & \cellcolor{yellow!20}\textcolor{blue}{2.64} (\textcolor{orange}{+29.4\%}) & \textcolor{blue}{2.54} (\textcolor{orange}{+24.5\%}) & \textcolor{blue}{2.53} (\textcolor{orange}{+24.0\%}) \\
+\midrule
+\multirow{2}{*}{MBPP} & Score & \cellcolor{yellow!15}35.6 & 35.4 (-0.2) & \cellcolor{yellow!15}35.6 (+0.0) & 35.4 (-0.2) \\
+& TPF & \textcolor{blue}{1.45} & \cellcolor{yellow!20}\textcolor{blue}{6.49} (\textcolor{orange}{+348\%}) & \textcolor{blue}{6.26} (\textcolor{orange}{+332\%}) & \textcolor{blue}{6.25} (\textcolor{orange}{+331\%}) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[H]
+\centering
+\caption{Dream full-sample main results. Scores are percentages; TPF is tokens per model forward with relative gain over the baseline.}
+\label{tab:dream-main}
+\renewcommand{\arraystretch}{1.14}
+\setlength{\tabcolsep}{4pt}
+\footnotesize
+\begin{tabular}{lc!{\vrule width 1pt}cccc}
+\toprule
+Task & Metric & Baseline & Progress-TIDAL & Distribution-TIDAL & Trajectory-TIDAL \\
+\midrule
+\multirow{2}{*}{GSM8K} & Score & \cellcolor{yellow!15}73.9 & 73.1 (-0.8) & 73.1 (-0.8) & 73.1 (-0.8) \\
+& TPF & \textcolor{blue}{1.56} & \cellcolor{yellow!20}\textcolor{blue}{1.73} (\textcolor{orange}{+10.9\%}) & \textcolor{blue}{1.70} (\textcolor{orange}{+9.0\%}) & \textcolor{blue}{1.65} (\textcolor{orange}{+5.8\%}) \\
+\midrule
+\multirow{2}{*}{HumanEval} & Score & \cellcolor{yellow!15}52.4 & 51.8 (-0.6) & \cellcolor{yellow!15}52.4 (+0.0) & 37.8 (-14.6) \\
+& TPF & \textcolor{blue}{1.66} & \cellcolor{yellow!20}\textcolor{blue}{1.84} (\textcolor{orange}{+10.8\%}) & \textcolor{blue}{1.83} (\textcolor{orange}{+10.2\%}) & \textcolor{blue}{1.75} (\textcolor{orange}{+5.4\%}) \\
+\midrule
+\multirow{2}{*}{Math500} & Score & \cellcolor{yellow!15}38.8 & 36.2 (-2.6) & 36.6 (-2.2) & 36.0 (-2.8) \\
+& TPF & \textcolor{blue}{2.06} & \cellcolor{yellow!20}\textcolor{blue}{2.39} (\textcolor{orange}{+16.0\%}) & \textcolor{blue}{2.34} (\textcolor{orange}{+13.6\%}) & \textcolor{blue}{2.27} (\textcolor{orange}{+10.2\%}) \\
+\midrule
+\multirow{2}{*}{MBPP} & Score & 52.4 & 53.8 (+1.4) & 54.2 (+1.8) & \cellcolor{yellow!15}55.0 (+2.6) \\
+& TPF & \textcolor{blue}{2.29} & \cellcolor{yellow!20}\textcolor{blue}{2.67} (\textcolor{orange}{+16.6\%}) & \textcolor{blue}{2.57} (\textcolor{orange}{+12.2\%}) & \textcolor{blue}{2.47} (\textcolor{orange}{+7.9\%}) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Ablations and Validation}
+
+\paragraph{Larger-model validation.}
+Table~\ref{tab:llada8b-ablation} keeps the same three-method comparison on LLaDA-8B.
+The larger model follows the same efficiency pattern as the main tables: all three variants improve TPF, while Progress-TIDAL gives the largest gain and the two adaptive variants provide more conservative transfer rules.
+
+\begin{table}[H]
+\centering
+\caption{LLaDA-8B full-sample model-scale ablation. Scores are percentages; TPF is tokens per model forward with relative gain over the baseline.}
+\label{tab:llada8b-ablation}
+\renewcommand{\arraystretch}{1.14}
+\setlength{\tabcolsep}{4pt}
+\footnotesize
+\begin{tabular}{lc!{\vrule width 1pt}cccc}
+\toprule
+Task & Metric & Baseline & Progress-TIDAL & Distribution-TIDAL & Trajectory-TIDAL \\
+\midrule
+\multirow{2}{*}{GSM8K} & Score & \cellcolor{yellow!15}77.6 & 76.7 (-0.8) & 77.4 (-0.2) & 77.5 (-0.1) \\
+& TPF & \textcolor{blue}{2.70} & \cellcolor{yellow!20}\textcolor{blue}{3.38} (\textcolor{orange}{+25.2\%}) & \textcolor{blue}{3.20} (\textcolor{orange}{+18.5\%}) & \textcolor{blue}{3.17} (\textcolor{orange}{+17.4\%}) \\
+\midrule
+\multirow{2}{*}{HumanEval} & Score & \cellcolor{yellow!15}37.2 & \cellcolor{yellow!15}37.2 (+0.0) & \cellcolor{yellow!15}37.2 (+0.0) & \cellcolor{yellow!15}37.2 (+0.0) \\
+& TPF & \textcolor{blue}{2.67} & \cellcolor{yellow!20}\textcolor{blue}{3.24} (\textcolor{orange}{+21.3\%}) & \textcolor{blue}{3.14} (\textcolor{orange}{+17.6\%}) & \textcolor{blue}{3.12} (\textcolor{orange}{+16.9\%}) \\
+\midrule
+\multirow{2}{*}{Math500} & Score & \cellcolor{yellow!15}35.4 & 34.4 (-1.0) & 35.0 (-0.4) & 35.0 (-0.4) \\
+& TPF & \textcolor{blue}{2.28} & \cellcolor{yellow!20}\textcolor{blue}{2.60} (\textcolor{orange}{+14.0\%}) & \textcolor{blue}{2.50} (\textcolor{orange}{+9.6\%}) & \textcolor{blue}{2.48} (\textcolor{orange}{+8.8\%}) \\
+\midrule
+\multirow{2}{*}{MBPP} & Score & \cellcolor{yellow!15}38.6 & 38.0 (-0.6) & 37.8 (-0.8) & 38.0 (-0.6) \\
+& TPF & \textcolor{blue}{2.24} & \cellcolor{yellow!20}\textcolor{blue}{4.13} (\textcolor{orange}{+84.4\%}) & \textcolor{blue}{3.98} (\textcolor{orange}{+77.7\%}) & \textcolor{blue}{3.94} (\textcolor{orange}{+75.9\%}) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Parameter-free sampling.}
+TIDAL derives its adaptive margins from the base threshold and online statistics rather than from task-specific constants.
+Replacing fixed entropy baselines, caps, and quota switches with entropy saturation and threshold-derived margins keeps the transfer rule interpretable while exposing the quality--efficiency tradeoffs seen in the full-sample tables.
+The resulting procedure is easier to analyze because each scalar in the transfer rule has a direct interpretation: confidence level, uncertainty saturation, confidence dispersion, decoded ratio, or temporal stability.
+
+\paragraph{Boundary ablation.}
+Explicit threshold clamps $[0.85,0.95]$, $[0.80,0.95]$, and $[0.80,1.0]$ were tested before the final no-bound version.
+Wider bounds did not activate; tighter bounds slowed decoding with little accuracy benefit.
+This supports the final data-derived threshold in Equation~\ref{eq:cv-threshold}.
+
+\paragraph{Role of temporal consistency.}
+Temporal consistency is not intended to maximize raw speed on every table row.
+It targets the failure mode in Proposition~1: a high-confidence but unstable token should not be treated as reliable.
+The motivation traces show that prediction changes decrease as blocks converge, making stability a natural signal for when parallel denoising has reached local consensus.
+
+\section{Limitations}
+
+TIDAL is an inference-time method and does not change the underlying model distribution.
+If a model assigns persistently high confidence to an incorrect token, temporal consistency alone may not prevent that error from being transferred.
+The theoretical analysis isolates one reliability condition rather than giving a complete convergence proof for masked diffusion decoding.
+Finally, TIDAL is evaluated on reasoning and code-generation benchmarks; broader open-ended generation settings may require additional quality checks beyond final-answer correctness.
+
+\section{Broader Impact}
+
+TIDAL reduces the number of effective decoding passes needed for diffusion language model inference, potentially lowering serving cost and energy use.
+The same efficiency improvement can make large-scale generation cheaper for harmful uses such as spam, disinformation, or insecure code generation.
+TIDAL is not a safety mechanism; it should be paired with the safeguards and deployment policies of the underlying language model.
+
+\section{Conclusion}
+
+TIDAL reframes diffusion language model acceleration as adaptive token transfer.
+Progress, Distribution, and Trajectory TIDAL share the same decoding interface but use different online signals to decide which masked positions can be written into the block.
+Across three diffusion LLMs and four benchmarks, the methods consistently improve TPF, with quality changes that depend on the model, task, and transfer signal.
+The results support a simple conclusion: efficient masked diffusion decoding should use not only how confident the model is at one step, but also how that confidence behaves across the sampling trajectory.
+
+\begin{thebibliography}{99}
+\small
+
+\bibitem[Austin et al.(2021)]{d3pm2021}
+Jacob Austin, Daniel D. Johnson, Jonathan Ho, Daniel Tarlow, and Rianne van den Berg.
+\newblock Structured denoising diffusion models in discrete state-spaces.
+\newblock In \emph{NeurIPS}, 2021.
+
+\bibitem[Ho et al.(2020)]{ddpm2020}
+Jonathan Ho, Ajay Jain, and Pieter Abbeel.
+\newblock Denoising diffusion probabilistic models.
+\newblock In \emph{NeurIPS}, 2020.
+
+\bibitem[Leviathan et al.(2023)]{specdecoding2023}
+Yaniv Leviathan, Matan Kalman, and Yossi Matias.
+\newblock Fast inference from transformers via speculative decoding.
+\newblock In \emph{ICML}, 2023.
+
+\bibitem[Li et al.(2022)]{diffusionlm2022}
+Xiang Lisa Li, John Thickstun, Ishaan Gulrajani, Percy Liang, and Tatsunori B. Hashimoto.
+\newblock Diffusion-LM improves controllable text generation.
+\newblock In \emph{NeurIPS}, 2022.
+
+\bibitem[Lou et al.(2023)]{sedd2023}
+Aaron Lou, Chenlin Meng, and Stefano Ermon.
+\newblock Discrete diffusion modeling by estimating the ratios of the data distribution.
+\newblock \emph{arXiv:2310.16834}, 2023.
+
+\bibitem[Nie et al.(2025)]{llada2025}
+Shen Nie, Fengqi Zhu, Zebin You, Xiaolu Zhang, Jingyang Ou, Jun Hu, Jun Zhou, Yankai Lin, Ji-Rong Wen, and Chongxuan Li.
+\newblock Large language diffusion models.
+\newblock \emph{arXiv:2502.09992}, 2025.
+
+\bibitem[Sahoo et al.(2024)]{mdlm2024}
+Subham Sahoo, et al.
+\newblock Simple and effective masked diffusion language models.
+\newblock \emph{arXiv:2406.07524}, 2024.
+
+\bibitem[Wu et al.(2025a)]{fastdllm2025}
+Chengyue Wu, Hao Zhang, Shuchen Xue, Zhijian Liu, Shizhe Diao, Ligeng Zhu, Ping Luo, Song Han, and Enze Xie.
+\newblock Fast-dLLM: Training-free acceleration of diffusion LLM by enabling KV cache and parallel decoding.
+\newblock \emph{arXiv:2505.22618}, 2025.
+
+\bibitem[Wu et al.(2025b)]{fastdllmv22025}
+Chengyue Wu, Hao Zhang, Shizhe Diao, Ligeng Zhu, Ping Luo, Song Han, and Enze Xie.
+\newblock Fast-dLLM v2: Toward faster diffusion language model inference.
+\newblock \emph{arXiv preprint}, 2025.
+
+\bibitem[Ye et al.(2025)]{dream2025}
+Jiacheng Ye, et al.
+\newblock Dream: Diffusion reasoning model.
+\newblock \emph{arXiv preprint}, 2025.
+
+\bibitem[Zheng et al.(2025)]{blockdiffusion2025}
+Kaiwen Zheng, et al.
+\newblock Block diffusion language models.
+\newblock \emph{arXiv preprint}, 2025.
+
+\bibitem[Kwon et al.(2023)]{vllm2023}
+Woosuk Kwon, Zhuohan Li, Siyuan Zhuang, Ying Sheng, Lianmin Zheng, Cody Hao Yu, Joseph E. Gonzalez, Hao Zhang, and Ion Stoica.
+\newblock Efficient memory management for large language model serving with PagedAttention.
+\newblock In \emph{SOSP}, 2023.
+
+\end{thebibliography}
+
+\input{checklist_tidal}
+
+\end{document}
